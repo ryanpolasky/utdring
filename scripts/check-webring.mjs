@@ -10,6 +10,8 @@
 import { readFileSync, writeFileSync, appendFileSync, mkdirSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
+import { lookup } from "node:dns/promises";
+import net from "node:net";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const TIMEOUT_MS = 20_000;
@@ -94,15 +96,57 @@ function restoreSites(html, sites) {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-async function get(url) {
+function isPrivateIp(ip) {
+  const clean = ip.replace(/^\[|\]$/g, "").toLowerCase();
+  if (net.isIP(clean) === 4) {
+    const [a, b] = clean.split(".").map(Number);
+    return a === 0 || a === 10 || a === 127 || a >= 224 || (a === 100 && b >= 64 && b <= 127) ||
+      (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) || (a === 192 && (b === 0 || b === 168)) ||
+      (a === 198 && (b === 18 || b === 19));
+  }
+  return clean === "::" || clean === "::1" || clean.startsWith("::ffff:") || clean.startsWith("fc") ||
+    clean.startsWith("fd") || /^fe[89ab]/.test(clean) || clean.startsWith("ff");
+}
+
+async function publicUrlError(rawUrl) {
+  let url;
+  try {
+    url = new URL(rawUrl);
+  } catch {
+    return "invalid URL";
+  }
+  if (!/^https?:$/.test(url.protocol)) return "only http(s) URLs can be checked";
+  if (url.username || url.password) return "URLs with credentials can't be checked";
+  const host = url.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  if (host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local") || host.endsWith(".internal") || host.endsWith(".lan")) {
+    return "private or local hostnames can't be checked";
+  }
+  if (net.isIP(host)) return isPrivateIp(host) ? "private or local network addresses can't be checked" : null;
+  try {
+    const addresses = await lookup(host, { all: true, verbatim: true });
+    if (addresses.some(({ address }) => isPrivateIp(address))) return "host resolves to a private or local network address";
+  } catch {}
+  return null;
+}
+
+async function get(url, redirects = 0) {
+  const blocked = await publicUrlError(url);
+  if (blocked) return { status: 0, ok: false, finalUrl: url, text: "", error: blocked, nonRetryable: true };
+
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
   try {
     const res = await fetch(url, {
-      redirect: "follow",
+      redirect: "manual",
       signal: controller.signal,
       headers: { "user-agent": UA, accept: "text/html,*/*;q=0.8" },
     });
+    const location = res.headers?.get?.("location");
+    if ([301, 302, 303, 307, 308].includes(res.status) && location) {
+      if (redirects >= 5) return { status: 0, ok: false, finalUrl: url, text: "", error: "too many redirects" };
+      await res.text().catch(() => {});
+      return get(new URL(location, url).href, redirects + 1);
+    }
     return { status: res.status, ok: res.ok, finalUrl: res.url || url, text: await res.text() };
   } catch (err) {
     return { status: 0, ok: false, finalUrl: url, text: "", error: err.name === "AbortError" ? "timed out" : err.message };
@@ -116,7 +160,7 @@ async function getWithRetry(url) {
   const delays = retryDelays();
   for (let i = 0; ; i++) {
     res = await get(url);
-    const retryable = res.error || res.status === 429 || res.status >= 500;
+    const retryable = (res.error && !res.nonRetryable) || res.status === 429 || res.status >= 500;
     if (!retryable || i >= delays.length) return res;
     await sleep(delays[i]);
   }
@@ -174,7 +218,14 @@ async function checkSite(site, sites) {
   const fragments = ringUrls(text)
     .map((u) => u.split("#")[1])
     .filter((f) => f != null)
-    .map((f) => decodeURIComponent(f.split("?")[0]).trim());
+    .map((f) => {
+      const raw = f.split("?")[0].trim();
+      try {
+        return decodeURIComponent(raw).trim();
+      } catch {
+        return raw;
+      }
+    });
 
   if (fragments.length === 0) return { level: "warn", note: "links to the ring but without a `#site` fragment, so prev/next can't work", status: res.status };
   if (fragments.some((f) => /[${]/.test(f) || f === "")) {
