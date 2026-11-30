@@ -1,16 +1,59 @@
 name: Request Reviewer
 on:
   pull_request_target:
-    types: [opened, reopened, ready_for_review]
+    types: [opened, reopened, ready_for_review, synchronize]
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: PR number to check
+        required: true
 permissions:
+  contents: read
   pull-requests: write
 jobs:
   request-review:
-    if: github.event.pull_request.user.login != 'ryanpolasky'
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.user.login != 'ryanpolasky'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - run: gh pr edit "$PR" --add-reviewer ryanpolasky
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Request reviewer
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
-          PR: ${{ github.event.pull_request.number }}
+          PR: ${{ github.event.pull_request.number || github.event.inputs.pr }}
+        run: gh pr edit "$PR" --add-reviewer ryanpolasky || echo "couldn't request ryanpolasky; continuing"
+
+      - name: Fetch the PR index.html
+        env:
+          PR: ${{ github.event.pull_request.number || github.event.inputs.pr }}
+        run: |
+          set -euo pipefail
+          git fetch --depth=1 origin "pull/$PR/head"
+          git show FETCH_HEAD:index.html > "$RUNNER_TEMP/pr-index.html"
+
+      - name: Check newly added sites
+        id: embed
+        run: node scripts/check-pr-embed.mjs --base index.html --head "$RUNNER_TEMP/pr-index.html" --out "$RUNNER_TEMP/embed-comment.md"
+
+      - name: Comment the embed result
+        if: steps.embed.outputs.state != 'skipped'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number || github.event.inputs.pr }}
+        run: |
+          set -euo pipefail
+          jq -Rs '{body: .}' "$RUNNER_TEMP/embed-comment.md" > "$RUNNER_TEMP/comment-payload.json"
+          existing=$(gh api "repos/$GH_REPO/issues/$PR/comments?per_page=100" --paginate \
+            --jq '.[] | select(.body | contains("<!-- utdring-embed-check -->")) | .id' | head -n 1)
+          if [ -n "$existing" ]; then
+            gh api -X PATCH "repos/$GH_REPO/issues/comments/$existing" --input "$RUNNER_TEMP/comment-payload.json" >/dev/null
+          else
+            gh api "repos/$GH_REPO/issues/$PR/comments" --input "$RUNNER_TEMP/comment-payload.json" >/dev/null
+          fi
