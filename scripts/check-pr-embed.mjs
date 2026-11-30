@@ -67,7 +67,7 @@ const allOk = results.every((result) => result.level === "ok");
 const lines = [
   "<!-- utdring-embed-check -->",
   allOk
-    ? "We found the webring embed, and it points at the correct entry — LGTM ✅"
+    ? "We found the webring embed, and it points at the correct entry ✅"
     : "We couldn’t automatically find the webring embed. Can you specify where it is?",
   "",
 ];
