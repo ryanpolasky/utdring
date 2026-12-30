@@ -1,6 +1,12 @@
 name: Webring Health Removal Merged
 
 on:
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Merged removal PR number
+        required: true
+        type: number
   pull_request_target:
     types: [closed]
 
@@ -21,3 +27,26 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
           PR: ${{ github.event.pull_request.number }}
+
+  notify:
+    if: >-
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+      (github.event.pull_request.merged && github.event.pull_request.head.ref == 'webring-health/remove-failing' &&
+       github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+      issues: write
+    concurrency: removal-notice-${{ inputs.pr || github.event.pull_request.number }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+      - run: python3 scripts/notify-removal.py
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          WEBRING_OWNER_OVERRIDES: ${{ secrets.WEBRING_OWNER_OVERRIDES }}
+          PR: ${{ inputs.pr || github.event.pull_request.number }}
