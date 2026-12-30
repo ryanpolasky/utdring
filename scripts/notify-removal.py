@@ -54,8 +54,15 @@ if not (pr["merged_at"] and pr["user"]["login"] == "github-actions[bot]"
 files = api(f"pulls/{number}/files")
 patch = next(f["patch"] for f in files if f["filename"] == "index.html")
 targets = removed(patch, r"\+") & removed(Path("index.html").read_text(), "")
-pages = api(f"issues/{number}/comments", "--paginate", "--slurp")
-seen = {c["body"] for page in pages for c in page if c["user"]["login"] == "github-actions[bot]"}
+seen = set()
+page = 1
+while True:
+    comments = api(f"issues/{number}/comments?per_page=100&page={page}")
+    seen.update(c["body"] for c in comments if c["user"]["login"] == "github-actions[bot]")
+    if len(comments) < 100:
+        break
+    page += 1
+
 for url in sorted(targets):
     row = next((r for r in pr["body"].splitlines()
                 if r.startswith("| ❌ |") and f"]({url})" in r), None)
@@ -80,4 +87,5 @@ for url in sorted(targets):
     if os.getenv("DRY_RUN"):
         print("Would notify one member")
     else:
-        api(f"issues/{number}/comments", "-f", f"body={body}")
+        subprocess.run(["gh", "api", f"repos/{repo}/issues/{number}/comments", "--input", "-", "--silent"],
+                       input=json.dumps({"body": body}), text=True, check=True)
